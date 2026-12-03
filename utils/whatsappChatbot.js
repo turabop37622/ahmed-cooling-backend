@@ -24,7 +24,8 @@ const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_MODEL = !process.env.GROQ_MODEL || process.env.GROQ_MODEL === 'openai/gpt-oss-20b' ? 'openai/gpt-oss-120b' : process.env.GROQ_MODEL;
 // Groq's free tier limits tokens per minute per model: when the main model is busy, the reply comes from this one
 // instead of "Sorry, I couldn't process that".
-const GROQ_FALLBACK_MODEL = process.env.GROQ_FALLBACK_MODEL || 'llama-3.3-70b-versatile';
+// (llama-3.3-70b was retired by Groq: the 20b gpt-oss model is the fallback now)
+const GROQ_FALLBACK_MODEL = process.env.GROQ_FALLBACK_MODEL || 'openai/gpt-oss-20b';
 const VISIT_CHARGE = (() => {
   const n = Number(process.env.VISIT_CHARGE);
   return Number.isFinite(n) && n >= 0 ? n : 30;

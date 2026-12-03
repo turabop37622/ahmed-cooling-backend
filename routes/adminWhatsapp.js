@@ -12,6 +12,7 @@ const whatsappCloud = require('../utils/whatsappCloud');
 const { logMessage, setStatus } = require('../utils/whatsappConversationStore');
 const { phoneVariants } = require('../utils/phone');
 const whatsappHealth = require('../utils/whatsappHealth');
+const { translate, hasArabicScript } = require('../utils/translate');
 
 const adminOnly = (req, res, next) => {
   if (req.user.role !== 'admin') return res.status(403).json({ success: false, message: 'Admin only' });
@@ -37,6 +38,14 @@ router.get('/conversations', auth, adminOnly, async (req, res) => {
   }
 });
 
+// Does this customer write in Arabic? Their chosen bot language, else their most recent text message.
+const customerWritesArabic = async (phone) => {
+  const conv = await WhatsAppConversation.findOne({ phone }).select('language').lean();
+  if (conv && conv.language === 'ar') return true;
+  const last = await WhatsAppMessage.findOne({ phone, direction: 'in', messageType: 'text' }).sort({ createdAt: -1 }).select('body').lean();
+  return !!(last && hasArabicScript(last.body));
+};
+
 // Meta only lets us send free text within 24h of the customer's last message to us.
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const windowFor = async (phone) => {
@@ -50,6 +59,13 @@ router.get('/conversations/:phone/messages', auth, adminOnly, async (req, res) =
   try {
     const phone = decodeURIComponent(req.params.phone);
     const messages = await WhatsAppMessage.find({ phone }).sort({ createdAt: 1 }).limit(500);
+    // Arabic customer messages get a Roman Urdu translation for the admin, once (saved), a few per request so the
+    // inbox's polling never waits long; the next poll fills in the rest.
+    const todo = messages.filter((m) => m.direction === 'in' && !m.translationUr && hasArabicScript(m.body) && !/^\[/.test(m.body)).slice(-6);
+    for (const m of todo) {
+      const ur = await translate(m.body.replace(/^🎤\s*/, ''), 'ur');
+      if (ur) { m.translationUr = ur; await WhatsAppMessage.updateOne({ _id: m._id }, { $set: { translationUr: ur } }); }
+    }
     res.json({ success: true, messages, ...(await windowFor(phone)) });
   } catch (err) {
     console.error('❌ Admin WhatsApp messages error:', err);
@@ -88,8 +104,23 @@ router.post('/conversations/:phone/reply', auth, adminOnly, async (req, res) => 
     if (!win.windowOpen) {
       return res.status(409).json({ success: false, windowOpen: false, message: 'The 24-hour reply window has closed: the customer has not written in the last 24 hours, so WhatsApp only allows an approved template message. Ask them to message us again, or call them.' });
     }
-    await whatsappCloud.sendTextMessage(phone, message);
-    await logMessage(phone, 'out', message, { messageType: 'text', sentBy: 'admin', adminUser: req.user.id });
+    // An Arabic customer gets the reply in Arabic: the admin may type Roman Urdu or English (translate: false sends as typed)
+    let toSend = message;
+    let originalText;
+    if (req.body.translate !== false && !hasArabicScript(message) && await customerWritesArabic(phone)) {
+      const arabic = await translate(message, 'ar');
+      if (!arabic) {
+        return res.status(502).json({ success: false, translateFailed: true, message: 'Could not translate the reply into Arabic right now. Try again, or send it as typed.' });
+      }
+      toSend = arabic;
+      originalText = message;
+    }
+    await whatsappCloud.sendTextMessage(phone, toSend);
+    await logMessage(phone, 'out', toSend, { messageType: 'text', sentBy: 'admin', adminUser: req.user.id });
+    // keep what the admin typed next to the Arabic that was sent
+    if (originalText) {
+      await WhatsAppMessage.findOneAndUpdate({ phone, direction: 'out', sentBy: 'admin' }, { $set: { originalText } }, { sort: { createdAt: -1 } }).catch(() => {});
+    }
     const conversation = await setStatus(phone, 'human');
     res.json({ success: true, conversation });
   } catch (err) {

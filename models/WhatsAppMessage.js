@@ -18,6 +18,10 @@ const whatsAppMessageSchema = new mongoose.Schema({
   delivery: { type: String, enum: ['accepted', 'sent', 'delivered', 'read', 'failed'] },
   deliveryAt: { type: Date },
   deliveryError: { code: Number, message: String },
+  // Admin inbox translation (utils/translate.js): an Arabic customer message translated into Roman Urdu for the admin,
+  // and, on an admin reply that was sent in Arabic, the Roman Urdu / English text the admin actually typed.
+  translationUr: { type: String },
+  originalText: { type: String },
 }, { timestamps: true });
 
 whatsAppMessageSchema.index({ phone: 1, createdAt: 1 });
