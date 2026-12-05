@@ -13,6 +13,10 @@ const { logMessage, setStatus } = require('../utils/whatsappConversationStore');
 const { phoneVariants } = require('../utils/phone');
 const whatsappHealth = require('../utils/whatsappHealth');
 const { translate, hasArabicScript } = require('../utils/translate');
+const { buildTechnicianDetailsMessage, displayPhone } = require('../utils/technicianDetailsMessage');
+
+const CUSTOMER_ASSIGNED_TEMPLATE = process.env.WHATSAPP_CUSTOMER_ASSIGNED_TEMPLATE || '';
+const DISPATCH_TEMPLATE_LANG = process.env.WHATSAPP_DISPATCH_TEMPLATE_LANG || 'en';
 
 const adminOnly = (req, res, next) => {
   if (req.user.role !== 'admin') return res.status(403).json({ success: false, message: 'Admin only' });
@@ -129,6 +133,59 @@ router.post('/conversations/:phone/reply', auth, adminOnly, async (req, res) => 
       return res.status(409).json({ success: false, windowOpen: false, message: 'The 24-hour reply window has closed: WhatsApp only allows an approved template message now. Ask the customer to message us again, or call them.' });
     }
     res.status(500).json({ success: false, message: err.response?.data?.error?.message || 'Failed to send message' });
+  }
+});
+
+// Sends the customer their technician's name and number ("the technician will contact you soon, thank you").
+// Body: { technicianId } (a technician account) or { technicianName, technicianPhone } (typed by the admin).
+// Inside the 24h window it is a normal message (Arabic for an Arabic customer). Outside it, Meta only allows an approved
+// template: WHATSAPP_CUSTOMER_ASSIGNED_TEMPLATE (body {{1}} customer {{2}} order number {{3}} technician {{4}} phone) is
+// used when it is configured. The conversation keeps its status (the bot goes on answering the customer).
+router.post('/conversations/:phone/technician-details', auth, adminOnly, async (req, res) => {
+  try {
+    const phone = decodeURIComponent(req.params.phone);
+    let technicianName = String(req.body.technicianName || '').trim().slice(0, 80);
+    let technicianPhone = String(req.body.technicianPhone || '').trim().slice(0, 30);
+    if (req.body.technicianId) {
+      const tech = await User.findOne({ _id: req.body.technicianId, role: 'technician' }).select('fullName phone').lean().catch(() => null);
+      if (!tech) return res.status(404).json({ success: false, message: 'Technician not found' });
+      technicianName = technicianName || tech.fullName || '';
+      technicianPhone = technicianPhone || tech.phone || '';
+    }
+    if (!technicianName || !technicianPhone) {
+      return res.status(400).json({ success: false, message: 'Technician name and phone number are required' });
+    }
+
+    const variants = phoneVariants(phone);
+    const [conv, account, booking] = await Promise.all([
+      WhatsAppConversation.findOne({ phone }).select('customerName').lean(),
+      User.findOne({ phone: { $in: variants }, role: 'customer' }).select('fullName').lean(),
+      Booking.findOne({ phone: { $in: variants }, deletedAt: null }).sort({ createdAt: -1 }).select('orderNumber customerName').lean(),
+    ]);
+    const customerName = String(req.body.customerName || booking?.customerName || account?.fullName || conv?.customerName || '').trim().slice(0, 60);
+    const arabic = await customerWritesArabic(phone);
+    const text = buildTechnicianDetailsMessage({ customerName, technicianName, technicianPhone, arabic });
+
+    const win = await windowFor(phone);
+    if (win.windowOpen) {
+      await whatsappCloud.sendTextMessage(phone, text);
+      await logMessage(phone, 'out', text, { messageType: 'text', sentBy: 'admin', adminUser: req.user.id });
+      return res.json({ success: true, sentAs: 'text', text });
+    }
+    if (!CUSTOMER_ASSIGNED_TEMPLATE) {
+      return res.status(409).json({ success: false, windowOpen: false, templateMissing: true, message: 'The 24-hour reply window has closed and no approved WhatsApp template is set up for technician details (WHATSAPP_CUSTOMER_ASSIGNED_TEMPLATE), so WhatsApp will not deliver it. Call the customer, or wait for them to message again.' });
+    }
+    await whatsappCloud.sendTemplateMessage(phone, CUSTOMER_ASSIGNED_TEMPLATE, DISPATCH_TEMPLATE_LANG, [
+      { type: 'body', parameters: [customerName || (arabic ? 'عميلنا' : 'Customer'), booking?.orderNumber || '-', technicianName, displayPhone(technicianPhone)].map((t) => ({ type: 'text', text: String(t).slice(0, 200) })) },
+    ]);
+    await logMessage(phone, 'out', `[Template: ${CUSTOMER_ASSIGNED_TEMPLATE}] ${text}`, { messageType: 'template', sentBy: 'admin', adminUser: req.user.id });
+    res.json({ success: true, sentAs: 'template', text });
+  } catch (err) {
+    console.error('❌ Admin WhatsApp technician details error:', err.response?.data || err.message);
+    if (err.response?.data?.error?.code === 131047) {
+      return res.status(409).json({ success: false, windowOpen: false, message: 'The 24-hour reply window has closed: WhatsApp only allows an approved template message now. Call the customer, or wait for them to message again.' });
+    }
+    res.status(500).json({ success: false, message: err.response?.data?.error?.message || 'Failed to send technician details' });
   }
 });
 
