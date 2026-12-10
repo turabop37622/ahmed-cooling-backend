@@ -13,6 +13,7 @@ const { notifyUser, notifyTechnicianJob } = require('../utils/notify');
 const autoAssign = require('../utils/autoAssign');
 const dispatch = require('../utils/dispatch');
 const whatsappCloud = require('../utils/whatsappCloud');
+const { logMessage } = require('../utils/whatsappConversationStore');
 const wallet = require('../utils/wallet');
 const { getCommissionRate, jobCommission, parseAmountCollected } = require('../utils/commission');
 // Shared with the website. Regular services are priced from the DATABASE (the source of truth); this file only adds
@@ -542,6 +543,7 @@ router.post('/admin/confirm/:bookingId', async (req, res) => {
     }
 
     notifyBooking(booking, 'confirmed');
+    afterAdminConfirm(booking);
     audit({ action: 'booking.status', target: { kind: 'booking', id: String(booking._id), label: booking.orderNumber }, before: { status: check.booking.status }, after: { status: 'confirmed', via: 'email-link' } });
     console.log('✅ Admin confirmed booking via email:', bookingId);
     return res.send(adminPage(
@@ -1044,7 +1046,9 @@ router.post('/public', auth, createLimiter, [
     // here would also hide it from the bot, which only looks at pending bookings. Without WhatsApp configured there is
     // nobody to ask, so the old immediate assignment stays as the fallback. Never fails the request: nobody matching, or
     // any error, leaves the booking pending for the admin.
-    const auto = whatsappCloud.isConfigured() ? null : await dispatch.dispatch(booking);
+    // While the admin confirms bookings first, it waits for the admin's Confirm either way.
+    const waitForAdmin = (await dispatch.getSettings()).adminConfirmFirst !== false;
+    const auto = whatsappCloud.isConfigured() || waitForAdmin ? null : await dispatch.dispatch(booking);
     if (auto && auto.mode === 'auto' && auto.booking) {
       notifyBooking(auto.booking, 'assigned');
       notifyTechnicianJob(auto.booking.technician, auto.booking, 'assigned').catch(() => {});
@@ -1130,6 +1134,7 @@ const createBookingForPhoneUnchecked = async ({ customerName, phone, serviceReco
   const servicePrice = serviceRecord.basePrice;
   const visitCharges = packageRecord ? 0 : VISIT_CHARGE;
   const totalAmount = servicePrice + visitCharges;
+  const adminFirst = (await dispatch.getSettings()).adminConfirmFirst !== false;
 
   const booking = await Booking.create({
     bookingId, orderNumber,
@@ -1150,6 +1155,9 @@ const createBookingForPhoneUnchecked = async ({ customerName, phone, serviceReco
     servicePrice, visitCharges, totalAmount,
     emailActionNonce,
     statusHistory: [{ status: 'pending', timestamp: new Date(), note: 'Booked via WhatsApp', actorRole: 'customer', actor: user ? user._id : undefined }],
+    // The customer has just confirmed every detail in the chat: when the admin confirms bookings first, there is no
+    // "please confirm" template for it, it simply waits for the admin.
+    ...(adminFirst ? { whatsappBot: { confirmationSentAt: new Date(), customerReply: 'confirm', customerRepliedAt: new Date() } } : {}),
   });
 
   const emailData = {
@@ -1164,6 +1172,8 @@ const createBookingForPhoneUnchecked = async ({ customerName, phone, serviceReco
   sendAdminNotificationEmail({ ...emailData, emailNonce: emailActionNonce });
   notifyBooking(booking, 'received');
 
+  // The admin confirms the time first (AppSetting.adminConfirmFirst): it goes to the technicians on the admin's Confirm.
+  if (adminFirst) return booking;
   const auto = await dispatch.dispatch(booking);
   if (auto && auto.mode === 'auto' && auto.booking) {
     notifyBooking(auto.booking, 'assigned');
@@ -1172,6 +1182,30 @@ const createBookingForPhoneUnchecked = async ({ customerName, phone, serviceReco
 
   return auto && auto.booking ? auto.booking : booking;
 };
+
+// The admin confirmed a pending booking (Bookings page or the email link). While the admin confirms bookings first, this
+// is the moment it goes to the technicians (offer or auto-assign, utils/dispatch.js) and the customer hears on WhatsApp
+// that the time is confirmed. Never throws: the status change has already been saved.
+const afterAdminConfirm = async (booking) => {
+  try {
+    if ((await dispatch.getSettings()).adminConfirmFirst === false) return;
+    const out = await dispatch.dispatch(booking, { fromStatus: 'confirmed' });
+    if (out && out.mode === 'auto' && out.booking) {
+      notifyBooking(out.booking, 'assigned');
+      notifyTechnicianJob(out.booking.technician, out.booking, 'assigned').catch(() => {});
+    }
+    if (whatsappCloud.isConfigured() && booking.phone) {
+      const text = booking.language === 'ar'
+        ? `✅ تم تأكيد حجزك رقم ${booking.orderNumber} بتاريخ ${booking.date} الساعة ${booking.time}. سنرسل لك بيانات الفني قريباً. شكراً لاختيارك ورشة أحمد للتبريد 🙏`
+        : `✅ Your booking #${booking.orderNumber} is confirmed for ${booking.date} at ${booking.time}. We will send you the technician's details soon. Thank you for choosing Ahmed Cooling Workshop 🙏`;
+      await whatsappCloud.sendTextMessage(booking.phone, text);
+      await logMessage(normalizePhone(booking.phone), 'out', text, { messageType: 'text', sentBy: 'bot' });
+    }
+  } catch (err) {
+    console.error('⚠️ After-confirm dispatch / WhatsApp failed:', err.response?.data?.error?.message || err.message);
+  }
+};
+router.afterAdminConfirm = afterAdminConfirm;
 router.createBookingForPhone = createBookingForPhone;
 // The WhatsApp bot (utils/whatsappManage.js) runs the same cancel / reschedule code as the app.
 router.cancelForOwner = cancelForOwner;
@@ -1429,6 +1463,7 @@ router.put('/:id/status', auth, async (req, res) => {
       await wallet.releaseHold(updated, { note: `Commission returned: #${updated.orderNumber} was cancelled` }).catch((e) => console.error('⚠️ Wallet release failed:', e.message));
     }
 
+    if (status === 'confirmed' && from === 'pending' && role === 'admin') afterAdminConfirm(updated);
     if (status === 'confirmed' && updated.email) {
       sendBookingConfirmedEmail(updated.email, {
         bookingId: updated.bookingId, orderNumber: updated.orderNumber,

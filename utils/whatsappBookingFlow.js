@@ -527,9 +527,15 @@ const createFromDraft = async (phone, draft, isAr) => {
     }
 
     await setDraft(phone, null);
-    await reply(phone, L(isAr,
-      `Your booking is confirmed! Order #${booking.orderNumber}, total SAR ${booking.totalAmount}. We'll see you on ${draft.date} at ${draft.time}.`,
-      `تم تأكيد حجزك! رقم الطلب ${booking.orderNumber}، الإجمالي ${booking.totalAmount} ريال. نراكم بتاريخ ${draft.date} الساعة ${draft.time}.`));
+    // While the admin confirms bookings first, it is a request until the admin has checked the technicians' schedule
+    const adminFirst = (await require('./dispatch').getSettings()).adminConfirmFirst !== false;
+    await reply(phone, adminFirst
+      ? L(isAr,
+        `Thank you! We have received your booking request #${booking.orderNumber} for ${draft.date} at ${draft.time}, total SAR ${booking.totalAmount}. Our team is checking the technicians' schedule and will confirm your time here shortly 🙏`,
+        `شكراً لك! استلمنا طلب حجزك رقم ${booking.orderNumber} بتاريخ ${draft.date} الساعة ${draft.time}، الإجمالي ${booking.totalAmount} ريال. يراجع فريقنا جدول الفنيين وسنؤكد لك الموعد هنا قريباً 🙏`)
+      : L(isAr,
+        `Your booking is confirmed! Order #${booking.orderNumber}, total SAR ${booking.totalAmount}. We'll see you on ${draft.date} at ${draft.time}.`,
+        `تم تأكيد حجزك! رقم الطلب ${booking.orderNumber}، الإجمالي ${booking.totalAmount} ريال. نراكم بتاريخ ${draft.date} الساعة ${draft.time}.`));
   } catch (err) {
     if (err.code === 'DUPLICATE_BOOKING') {
       // Same service already booked and still open on that day: no second booking

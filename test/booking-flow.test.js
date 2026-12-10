@@ -633,7 +633,11 @@ test('report-issue sends a bilingual notification', async () => {
 // ---------------------------------------------------------------------------------------------------------------
 // Technicians: auto-assign on create, one active job at a time, completion + commission (TECH-CONTRACT).
 // ---------------------------------------------------------------------------------------------------------------
-test('booking create: an auto-assigned booking is returned as assigned and the technician gets a job push', async () => {
+test('booking create (admin confirms first OFF): an auto-assigned booking is returned as assigned and the technician gets a job push', async () => {
+  const dispatchMod = require('../utils/dispatch');
+  const realGetSettings = dispatchMod.getSettings;
+  dispatchMod.getSettings = async () => ({ ...(await realGetSettings()), adminConfirmFirst: false });
+  try {
   autoAssignResult = (booking) => ({
     booking: { ...booking, status: 'assigned', technician: IDS.tech, assignedBy: 'auto', assignedAt: new Date() },
     technician: { _id: IDS.tech, fullName: 'Tech' },
@@ -657,6 +661,19 @@ test('booking create: an auto-assigned booking is returned as assigned and the t
   assert.equal(pending.json.data.booking.status, 'pending');
   await new Promise((r) => setTimeout(r, 30));
   assert.ok(!notifications.some((n) => n.data?.kind === 'job'));
+  } finally {
+    dispatchMod.getSettings = realGetSettings;
+  }
+});
+
+test('booking create (admin confirms first, the default): the booking waits for the admin, nobody is assigned', async () => {
+  let called = false;
+  autoAssignResult = (booking) => { called = true; return { booking: { ...booking, status: 'assigned', technician: IDS.tech }, technician: { _id: IDS.tech } }; };
+  const res = await call('POST', '/public', IDS.customer, { ...goodBooking, time: '3:00 PM' });
+  assert.equal(res.status, 201);
+  assert.equal(res.json.data.booking.status, 'pending');
+  assert.equal(called, false, 'not sent to technicians before the admin confirms');
+  autoAssignResult = null;
 });
 
 test('booking create with WhatsApp on: nothing goes to a technician until the customer confirms on WhatsApp', async () => {
@@ -802,6 +819,36 @@ test('WhatsApp booking for a number an unproven app account typed in: phone-only
     assert.equal(created.statusHistory[0].actor, undefined);
     assert.equal(created.email, '');
     assert.equal(booking.status, 'pending');
+  } finally {
+    User.findOne = saved.findOne; Booking.create = saved.create; dispatch.dispatch = saved.dispatch;
+  }
+});
+
+test('admin confirms first: a WhatsApp booking waits for the admin, and the admin\'s Confirm sends it to the technicians', async () => {
+  const dispatch = require('../utils/dispatch');
+  const saved = { findOne: User.findOne, create: Booking.create, dispatch: dispatch.dispatch };
+  let created = null;
+  const dispatched = [];
+  User.findOne = async () => null;
+  Booking.create = async (data) => { created = data; return { ...data, _id: IDS.booking }; };
+  dispatch.dispatch = async (b, opts) => { dispatched.push(opts || {}); return null; };
+  try {
+    const realUserCreate = User.create;
+    User.create = async (d) => ({ ...d, _id: IDS.other });
+    await router.createBookingForPhone({
+      customerName: 'Ayesha', phone: '0554168612', serviceRecord: { _id: 'svc2', name: 'Microwave Repair', basePrice: 150, category: 'appliance' },
+      date: day(2), time: '6:00 PM', address: 'Al Aziziyah, Jeddah', language: 'en',
+    });
+    User.create = realUserCreate;
+    assert.equal(created.status, 'pending');
+    assert.equal(created.whatsappBot.customerReply, 'confirm', 'no "please confirm" template for it');
+    assert.equal(dispatched.length, 0, 'not sent to technicians on creation');
+
+    // The admin confirms it on the Bookings page: now it goes to the technicians
+    db = makeBooking({ status: 'pending' });
+    assert.equal((await call('PUT', `/${IDS.booking}/status`, IDS.admin, { status: 'confirmed' })).status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(dispatched, [{ fromStatus: 'confirmed' }]);
   } finally {
     User.findOne = saved.findOne; Booking.create = saved.create; dispatch.dispatch = saved.dispatch;
   }

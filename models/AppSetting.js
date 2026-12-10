@@ -9,6 +9,9 @@ const appSettingSchema = new mongoose.Schema({
   commissionRate: { type: Number, default: DEFAULT_COMMISSION_RATE, min: 0, max: 0.5 },
   // Technician dispatch (utils/dispatch.js). While offerMode is off, bookings are auto-assigned as before.
   offerMode: { type: Boolean, default: false },
+  // The admin confirms every booking (checks the time with the technicians) before it goes to technicians. While on,
+  // a booking stays 'pending' after the customer's "Yes" / a WhatsApp booking, and the admin's Confirm dispatches it.
+  adminConfirmFirst: { type: Boolean, default: true },
   // Minutes an open booking may wait for a technician before the admins are alerted.
   openAlertMin: { type: Number, default: 10, min: 1, max: 240 },
   lateGraceMin: { type: Number, default: 15, min: 1, max: 240 },

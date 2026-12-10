@@ -28,7 +28,7 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
 const DEFAULT_SETTINGS = Object.freeze({
-  offerMode: false, openAlertMin: 10,
+  offerMode: false, adminConfirmFirst: true, openAlertMin: 10,
   lateGraceMin: 15, maxCancelsPerDay: 3, freezeHours: 24, deferDays: 7,
 });
 

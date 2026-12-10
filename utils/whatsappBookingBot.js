@@ -122,6 +122,34 @@ const finalizeConfirm = async (confirmed, phone) => {
   await notifyAdminBookingReply(finalBooking, { reply: 'confirm', autoAssigned: !!auto });
 };
 
+// The customer said yes while the admin confirms bookings first (AppSetting.adminConfirmFirst): the booking stays
+// 'pending' with the customer's answer saved, the customer is told the time will be confirmed shortly, and the admin
+// gets the email. The admin's Confirm (routes/bookings.js afterAdminConfirm) sends it to the technicians.
+// extraSet: more fields to save with the answer (the corrected address). Returns false if the booking had moved on.
+const holdForAdmin = async (booking, phone, { extraSet = {}, note = 'Customer confirmed via WhatsApp, waiting for the admin to confirm the time' } = {}) => {
+  const held = await Booking.findOneAndUpdate(
+    { _id: booking._id, status: 'pending' },
+    {
+      $set: { ...extraSet, 'whatsappBot.customerReply': 'confirm', 'whatsappBot.customerRepliedAt': new Date() },
+      $push: { statusHistory: { status: 'pending', timestamp: new Date(), note, actorRole: 'customer' } },
+    },
+    { new: true }
+  );
+  if (!held) return false;
+  const ack = L(held,
+    `Thank you! We have received booking #${held.orderNumber} for ${held.date} at ${held.time}. Our team is checking the technicians' schedule and will confirm your time here shortly 🙏`,
+    `شكراً لك! استلمنا حجزك رقم ${held.orderNumber} بتاريخ ${held.date} الساعة ${held.time}. يراجع فريقنا جدول الفنيين وسنؤكد لك الموعد هنا قريباً 🙏`);
+  await whatsappCloud.sendTextMessage(phone, ack);
+  await logMessage(phone, 'out', ack, { messageType: 'text', sentBy: 'bot' });
+  await notifyAdminIssue(held, {
+    issue: 'Customer confirmed: please confirm the time',
+    detail: 'The customer said YES on WhatsApp. Check that a technician is free at this time, change the time if needed, then press Confirm on the Bookings page. Only then is it sent to the technicians.',
+  });
+  return true;
+};
+
+const adminConfirmsFirst = async () => (await dispatch.getSettings()).adminConfirmFirst !== false;
+
 // ============================================
 // OUTGOING: the "please confirm" nudge, seconds after a booking is created
 // ============================================
@@ -293,6 +321,10 @@ const handleBookingButton = async (phone, payload) => {
       return true;
     }
 
+    if (await adminConfirmsFirst()) {
+      await holdForAdmin(booking, phone);
+      return true;
+    }
     const confirmed = await Booking.findOneAndUpdate(
       { _id: booking._id, status: 'pending' },
       {
@@ -408,6 +440,13 @@ const handleAddressFixText = async (phone, text) => {
     return true;
   }
 
+  if (await adminConfirmsFirst()) {
+    await holdForAdmin(booking, phone, {
+      extraSet: { address, city, 'whatsappBot.awaitingAddressFix': false },
+      note: 'Customer confirmed via WhatsApp (address corrected), waiting for the admin to confirm the time',
+    });
+    return true;
+  }
   const confirmed = await Booking.findOneAndUpdate(
     { _id: booking._id, status: 'pending' },
     {

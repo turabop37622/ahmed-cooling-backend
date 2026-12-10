@@ -255,6 +255,10 @@ router.put('/dispatch-settings', async (req, res) => {
       if (typeof req.body.offerMode !== 'boolean') return badRequest(res, 'offerMode must be true or false');
       $set.offerMode = req.body.offerMode;
     }
+    if (req.body.adminConfirmFirst !== undefined) {
+      if (typeof req.body.adminConfirmFirst !== 'boolean') return badRequest(res, 'adminConfirmFirst must be true or false');
+      $set.adminConfirmFirst = req.body.adminConfirmFirst;
+    }
     for (const [key, [min, max]] of Object.entries(SETTING_LIMITS)) {
       if (req.body[key] === undefined) continue;
       const n = Number(req.body[key]);
