@@ -531,6 +531,17 @@ const createFromDraft = async (phone, draft, isAr) => {
       `Your booking is confirmed! Order #${booking.orderNumber}, total SAR ${booking.totalAmount}. We'll see you on ${draft.date} at ${draft.time}.`,
       `تم تأكيد حجزك! رقم الطلب ${booking.orderNumber}، الإجمالي ${booking.totalAmount} ريال. نراكم بتاريخ ${draft.date} الساعة ${draft.time}.`));
   } catch (err) {
+    if (err.code === 'DUPLICATE_BOOKING') {
+      // Same service already booked and still open on that day: no second booking
+      await setDraft(phone, null);
+      const ex = err.existing;
+      await reply(phone, ex
+        ? L(isAr,
+          `You already have a booking for this service on ${ex.date} at ${ex.time} (Order #${ex.orderNumber}), so we did not book it again. To change the time, just tell us here.`,
+          `لديك حجز لهذه الخدمة بتاريخ ${ex.date} الساعة ${ex.time} (رقم الطلب ${ex.orderNumber})، لذلك لم نكرر الحجز. لتغيير الموعد أخبرنا هنا.`)
+        : L(isAr, 'Your booking is already being created. Please wait a moment.', 'جارٍ إنشاء حجزك بالفعل. الرجاء الانتظار قليلاً.'));
+      return;
+    }
     console.error('❌ WhatsApp booking-flow create failed:', err.response?.data || err.message);
     await setDraft(phone, null);
     await reply(phone, L(isAr,

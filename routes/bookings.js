@@ -889,6 +889,34 @@ const serviceIdVariants = (serviceId) => {
   return ids;
 };
 
+// One open booking per customer, per service, per day: the same customer (by account or by phone number) cannot book the
+// same service again on a date where that service is still open (pending ... in progress), whatever the time. A second
+// visit the same day is arranged by changing the first booking, or by the admin. Returns the open booking, or null.
+const findOpenDuplicate = ({ userId, phone, serviceId, date }) => {
+  const ids = serviceIdVariants(serviceId);
+  const who = [];
+  if (userId) who.push({ user: userId });
+  if (phone) who.push({ phone: { $in: phoneVariants(phone) } });
+  if (!who.length) return null;
+  return Booking.findOne({
+    date, status: { $in: ACTIVE_STATUSES }, ...NOT_DELETED,
+    $and: [{ $or: who }, { $or: [{ 'service.id': { $in: ids } }, { service: { $in: ids } }] }],
+  }, 'orderNumber date time status');
+};
+
+// Two requests for the same customer + service + day at the same moment (a double tap, a retried request) both pass the
+// check above before either is saved. This server holds a key while one of them is being created; the other is refused.
+const bookingsBeingCreated = new Set();
+const claimBookingSlot = (key) => {
+  if (bookingsBeingCreated.has(key)) return null;
+  bookingsBeingCreated.add(key);
+  return () => bookingsBeingCreated.delete(key);
+};
+
+const duplicateMessage = (existing, isAr) => (isAr
+  ? `لديك حجز مفتوح لهذه الخدمة في نفس اليوم (رقم ${existing.orderNumber}، الساعة ${existing.time}). يمكنك تعديل موعده أو إلغاؤه من "حجوزاتي".`
+  : `You already have an open booking for this service on this day (#${existing.orderNumber} at ${existing.time}). Change its time or cancel it from My bookings.`);
+
 router.post('/public', auth, createLimiter, [
   body('customerName').isString().trim().isLength({ min: 2, max: 100 }).withMessage('Name required'),
   body('phone').isString().trim().notEmpty().withMessage('Phone required').custom(phoneValidator),
@@ -897,6 +925,7 @@ router.post('/public', auth, createLimiter, [
   body('time').isString().withMessage('Time required'),
   body('address').isString().trim().isLength({ min: 3, max: 300 }).withMessage('Address required'),
 ], async (req, res) => {
+  let releaseSlot = null;
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ success: false, errors: errors.array(), message: errors.array()[0].msg });
@@ -950,14 +979,17 @@ router.post('/public', auth, createLimiter, [
       if (existing) return res.status(201).json(createdResponse(existing));
     }
 
-    // Same customer, same service, same slot, still open -> almost certainly a double click. Also matches bookings
-    // stored before ids/times were normalised (string service id, bare ObjectId service, '10:00AM').
-    const ids = serviceIdVariants(serviceRecord._id);
-    const duplicate = await Booking.findOne({
-      user: authenticatedUser._id, date, time: timeMatcher(time), status: { $in: ACTIVE_STATUSES }, ...NOT_DELETED,
-      $or: [{ 'service.id': { $in: ids } }, { service: { $in: ids } }],
-    });
-    if (duplicate) return res.status(409).json({ success: false, message: 'You already have this service booked for that time' });
+    // One open booking per customer + service + day (see findOpenDuplicate). Also matches bookings stored before ids
+    // were normalised (string service id, bare ObjectId service).
+    releaseSlot = claimBookingSlot(`${authenticatedUser._id}|${String(serviceRecord._id)}|${date}`);
+    if (!releaseSlot) return res.status(409).json({ success: false, duplicate: true, message: 'This booking is already being created. Please wait a moment and check My bookings.' });
+    const duplicate = await findOpenDuplicate({ userId: authenticatedUser._id, phone, serviceId: serviceRecord._id, date });
+    if (duplicate) {
+      return res.status(409).json({
+        success: false, duplicate: true, existingOrderNumber: duplicate.orderNumber,
+        message: duplicateMessage(duplicate, language === 'ar'), messageAr: duplicateMessage(duplicate, true),
+      });
+    }
 
     const bookingId   = `BK${crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
     // The date part of the order number is the Saudi date.
@@ -991,6 +1023,7 @@ router.post('/public', auth, createLimiter, [
       ...(idempotencyKey ? { idempotencyKey } : {}),
       statusHistory: [{ status: 'pending', timestamp: new Date(), note: `User: ${authenticatedUser.fullName}`, actorRole: 'customer', actor: authenticatedUser._id }],
     });
+    releaseSlot(); releaseSlot = null; // saved: from here the duplicate check finds it
 
     const emailData = {
       bookingId, orderNumber, customerName,
@@ -1033,6 +1066,8 @@ router.post('/public', auth, createLimiter, [
     }
     console.error('❌ Booking error:', error);
     res.status(500).json({ success: false, message: 'Failed to create booking' });
+  } finally {
+    if (releaseSlot) releaseSlot();
   }
 });
 
@@ -1042,7 +1077,31 @@ router.post('/public', auth, createLimiter, [
 // phone+OTP login path (authProvider: 'phone') already used elsewhere in this app.
 // `serviceRecord` must already be a loaded, active Service document or catalogue package (the caller is
 // responsible for resolving whichever one the customer picked, since WhatsApp has no id-aware input widget).
-const createBookingForPhone = async ({ customerName, phone, serviceRecord, date, time, address, language, coordinates }) => {
+// Throws an error with code 'DUPLICATE_BOOKING' (and .existing) when this number already has the same service open on
+// that day (findOpenDuplicate), so the bot can tell the customer instead of booking twice.
+const createBookingForPhone = async (args) => {
+  const normalizedPhone = normalizePhone(args.phone);
+  const release = claimBookingSlot(`${normalizedPhone}|${String(args.serviceRecord._id)}|${args.date}`);
+  if (!release) {
+    const err = new Error('This booking is already being created');
+    err.code = 'DUPLICATE_BOOKING';
+    throw err;
+  }
+  try {
+    const existing = await findOpenDuplicate({ phone: normalizedPhone, serviceId: args.serviceRecord._id, date: args.date });
+    if (existing) {
+      const err = new Error('An open booking for this service already exists on that day');
+      err.code = 'DUPLICATE_BOOKING';
+      err.existing = existing;
+      throw err;
+    }
+    return await createBookingForPhoneUnchecked(args);
+  } finally {
+    release();
+  }
+};
+
+const createBookingForPhoneUnchecked = async ({ customerName, phone, serviceRecord, date, time, address, language, coordinates }) => {
   const normalizedPhone = normalizePhone(phone);
   const packageRecord = CATALOGUE_PACKAGES.find((item) => item._id === String(serviceRecord._id)) || null;
 

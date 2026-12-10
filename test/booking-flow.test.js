@@ -549,12 +549,12 @@ test('reschedule: date must be today..+60 days (Riyadh) and the time a real slot
   assert.equal((await call('PUT', `/${IDS.booking}/reschedule`, IDS.customer, { date: day(6) })).status, 400, 'customers cannot move a job once the technician is on the way');
 });
 
-test('booking create: time is normalised, and the duplicate check matches legacy spellings and legacy service ids', async () => {
+test('booking create: time is normalised, and the duplicate check covers the whole day, the account and the phone, legacy service ids', async () => {
   let created;
   let duplicateQuery;
   const realCreate = Booking.create;
   Booking.create = async (data) => { created = data; return { ...data, _id: 'x' }; };
-  Booking.findOne = async (q) => { if (q.time) duplicateQuery = q; return null; };
+  Booking.findOne = async (q) => { if (q.$and) duplicateQuery = q; return null; };
   try {
     const ok = await call('POST', '/public', IDS.customer, { ...goodBooking, time: '10:00am' });
     assert.equal(ok.status, 201);
@@ -562,12 +562,49 @@ test('booking create: time is normalised, and the duplicate check matches legacy
     assert.ok(!('emailActionNonce' in ok.json.data.booking), 'the email-link secret is not sent to the customer');
     assert.match(created.emailActionNonce, /^[a-f0-9]{32}$/);
     assert.match(created.orderNumber, /^ORD-\d{8}-[A-F0-9]{8}$/);
-    for (const legacy of ['10:00AM', '10:00 am', '10:00 AM', '10:00', ' 10:00 a.m. ']) assert.ok(duplicateQuery.time.test(legacy), legacy);
-    for (const other of ['10:30 AM', '10:00 PM', '22:00', '1:00 AM']) assert.ok(!duplicateQuery.time.test(other), other);
-    const ids = duplicateQuery.$or[0]['service.id'].$in.map(String);
+    assert.equal(duplicateQuery.time, undefined, 'any time on that day counts');
+    assert.equal(duplicateQuery.date, goodBooking.date);
+    const [who, svc] = duplicateQuery.$and;
+    assert.ok(who.$or.some((c) => String(c.user) === IDS.customer), 'same account');
+    assert.ok(who.$or.some((c) => c.phone && c.phone.$in.length > 0), 'same phone number');
+    const ids = svc.$or[0]['service.id'].$in.map(String);
     assert.ok(ids.includes('507f1f77bcf86cd799439013'), 'string id');
-    assert.ok(duplicateQuery.$or[0]['service.id'].$in.some((v) => v && v._bsontype === 'ObjectId'), 'ObjectId');
+    assert.ok(svc.$or[0]['service.id'].$in.some((v) => v && v._bsontype === 'ObjectId'), 'ObjectId');
     assert.deepEqual(duplicateQuery.deletedAt, null);
+  } finally {
+    Booking.create = realCreate;
+  }
+});
+
+test('booking create: the same service again on the same day (another time) is refused while the first is open', async () => {
+  let createdCount = 0;
+  const realCreate = Booking.create;
+  Booking.create = async (data) => { createdCount += 1; return { ...data, _id: 'x' }; };
+  Booking.findOne = async (q) => (q.$and ? { orderNumber: 'ORD-20261207-78723471', date: goodBooking.date, time: '8:00 PM', status: 'assigned' } : null);
+  try {
+    const res = await call('POST', '/public', IDS.customer, { ...goodBooking, time: '6:00 PM' });
+    assert.equal(res.status, 409);
+    assert.equal(res.json.duplicate, true);
+    assert.equal(res.json.existingOrderNumber, 'ORD-20261207-78723471');
+    assert.match(res.json.message, /already have an open booking/);
+    assert.equal(createdCount, 0, 'no second booking');
+  } finally {
+    Booking.create = realCreate;
+  }
+});
+
+test('booking create: two identical requests at the same moment make one booking', async () => {
+  let createdCount = 0;
+  const realCreate = Booking.create;
+  Booking.create = async (data) => { createdCount += 1; await new Promise((r) => setTimeout(r, 40)); return { ...data, _id: 'x' }; };
+  Booking.findOne = async () => null; // neither request sees the other in the database yet
+  try {
+    const results = await Promise.all([
+      call('POST', '/public', IDS.customer, { ...goodBooking }),
+      call('POST', '/public', IDS.customer, { ...goodBooking }),
+    ]);
+    assert.deepEqual(results.map((r) => r.status).sort(), [201, 409]);
+    assert.equal(createdCount, 1);
   } finally {
     Booking.create = realCreate;
   }
@@ -767,5 +804,24 @@ test('WhatsApp booking for a number an unproven app account typed in: phone-only
     assert.equal(booking.status, 'pending');
   } finally {
     User.findOne = saved.findOne; Booking.create = saved.create; dispatch.dispatch = saved.dispatch;
+  }
+});
+
+test('WhatsApp booking: the same number cannot book the same service twice on one day', async () => {
+  const saved = { findOne: Booking.findOne, create: Booking.create };
+  let createdCount = 0;
+  Booking.findOne = async (q) => (q.$and ? { orderNumber: 'ORD-1', date: day(1), time: '8:00 PM', status: 'pending' } : null);
+  Booking.create = async (data) => { createdCount += 1; return { ...data, _id: IDS.booking }; };
+  try {
+    await assert.rejects(
+      router.createBookingForPhone({
+        customerName: 'Ayesha', phone: '0554168612', serviceRecord: { _id: 'svc1', name: 'Microwave Repair', basePrice: 150, category: 'appliance' },
+        date: day(1), time: '6:00 PM', address: 'Al Aziziyah, Jeddah', language: 'en',
+      }),
+      (err) => err.code === 'DUPLICATE_BOOKING' && err.existing.orderNumber === 'ORD-1'
+    );
+    assert.equal(createdCount, 0);
+  } finally {
+    Booking.findOne = saved.findOne; Booking.create = saved.create;
   }
 });
