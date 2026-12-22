@@ -194,10 +194,32 @@ router.post('/conversations/:phone/technician-details', auth, adminOnly, async (
 router.post('/conversations/:phone/release', auth, adminOnly, async (req, res) => {
   try {
     const phone = decodeURIComponent(req.params.phone);
+    await WhatsAppConversation.updateOne({ phone }, { $set: { botOff: false }, $unset: { botOffAt: 1 } });
     const conversation = await setStatus(phone, 'bot');
     res.json({ success: true, conversation });
   } catch (err) {
     console.error('❌ Admin WhatsApp release error:', err);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+// Switches the bot off (or on again) for one chat. Body: { enabled: boolean }. Off: the bot answers nothing in this
+// chat, with no time limit, and the chat shows as "you are replying". On: the bot answers the customer's next message.
+router.post('/conversations/:phone/bot', auth, adminOnly, async (req, res) => {
+  try {
+    const phone = decodeURIComponent(req.params.phone);
+    if (typeof req.body.enabled !== 'boolean') return res.status(400).json({ success: false, message: 'enabled must be true or false' });
+    const now = new Date();
+    const conversation = await WhatsAppConversation.findOneAndUpdate(
+      { phone },
+      req.body.enabled
+        ? { $set: { botOff: false, status: 'bot', statusChangedAt: now }, $unset: { botOffAt: 1 } }
+        : { $set: { botOff: true, botOffAt: now, status: 'human', statusChangedAt: now }, $setOnInsert: { phone } },
+      { upsert: !req.body.enabled, new: true }
+    );
+    res.json({ success: true, conversation });
+  } catch (err) {
+    console.error('❌ Admin WhatsApp bot switch error:', err);
     res.status(500).json({ success: false, message: 'Server error' });
   }
 });

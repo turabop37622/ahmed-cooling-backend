@@ -108,6 +108,9 @@ const handleMessage = async (message, waId, customerName) => {
     }
   }
 
+  // The admin switched the bot off for this chat: the message is in the inbox, and the bot says nothing at all.
+  if (conversation?.botOff) return;
+
   if (payload && await bookingBot.handleBookingButton(phone, payload)) return;
   if (isText && await bookingBot.handleBookingReasonText(phone, text)) return;
   if (isText && await bookingBot.handleAddressFixText(phone, text)) return;
@@ -283,4 +286,5 @@ router.post('/webhook', (req, res) => {
   }
 });
 
+router.handleMessage = handleMessage; // for tests
 module.exports = router;

@@ -9,6 +9,10 @@ const whatsAppConversationSchema = new mongoose.Schema({
   status: { type: String, enum: ['bot', 'needs_human', 'human'], default: 'bot' },
   // When `status` last changed: a handoff nobody answers must not leave the customer talking to a silent bot forever.
   statusChangedAt: { type: Date },
+  // The admin switched the bot off for this chat (WhatsApp Inbox): the bot does not answer anything here until the admin
+  // switches it on again, with no time limit. The admin replies by hand.
+  botOff: { type: Boolean, default: false },
+  botOffAt: { type: Date },
   lastMessagePreview: { type: String, default: '' },
   lastMessageAt: { type: Date, default: Date.now },
   lastDirection: { type: String, enum: ['in', 'out'] },
